@@ -32,3 +32,11 @@ def initialize_database(path: Path) -> None:
                 )
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT NOT NULL PRIMARY KEY,
+                request_signature TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                response_body TEXT NOT NULL
+            )
+        """)
