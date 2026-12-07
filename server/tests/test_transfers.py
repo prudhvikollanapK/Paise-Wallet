@@ -25,8 +25,8 @@ class TransferTests(IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["balance_paise"], 500)
 
-    async def start_app(self, database_path: Path | None = None) -> AsyncClient:
-        app = create_app(database_path or self.database_path)
+    async def start_app(self, database_path: Path | None = None, *, api_prefix: str = "") -> AsyncClient:
+        app = create_app(database_path or self.database_path, api_prefix=api_prefix)
         await self.running_apps.enter_async_context(app.router.lifespan_context(app))
         return await self.running_apps.enter_async_context(
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
@@ -228,3 +228,26 @@ class TransferTests(IsolatedAsyncioTestCase):
         persisted = await restarted.get(f"/accounts/{sender_code}/balance")
         self.assertEqual(persisted.status_code, 200)
         self.assertEqual(persisted.json(), sender.json())
+
+    async def test_deployed_docs_and_wallet_routes_use_api_prefix(self) -> None:
+        client = await self.start_app(api_prefix="/api")
+
+        docs = await client.get("/api/docs")
+        self.assertEqual(docs.status_code, 200)
+        self.assertIn("/api/openapi.json", docs.text)
+
+        schema = await client.get("/api/openapi.json")
+        self.assertEqual(schema.status_code, 200)
+        self.assertEqual(set(schema.json()["paths"]), {
+            "/api/accounts",
+            "/api/accounts/{account_id}/balance",
+            "/api/accounts/{account_id}/deposit",
+            "/api/transfers",
+        })
+
+        account = await client.post("/api/accounts")
+        self.assertEqual(account.status_code, 201)
+        code = account.json()["account_code"]
+        balance = await client.get(f"/api/accounts/{code}/balance")
+        self.assertEqual(balance.status_code, 200)
+        self.assertEqual(balance.json(), account.json())

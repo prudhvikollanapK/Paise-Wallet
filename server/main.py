@@ -9,17 +9,13 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI, HTTPException, Response, status
 from pydantic import BaseModel, Field, StringConstraints
 
-from database import (
-    DEFAULT_DATABASE_PATH,
-    MAX_BALANCE_PAISE,
-    allocate_account_code,
-    connect,
-    initialize_database,
-    write_transaction,
-)
-from idempotency import IdempotencyKey, execute_write
+if __package__:
+    from . import database, idempotency
+else:
+    import database
+    import idempotency
 
-PositivePaise = Annotated[int, Field(strict=True, gt=0, le=MAX_BALANCE_PAISE)]
+PositivePaise = Annotated[int, Field(strict=True, gt=0, le=database.MAX_BALANCE_PAISE)]
 AccountCode = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{8}$", to_upper=True)]
 AccountReference = UUID | AccountCode
 
@@ -47,7 +43,7 @@ class TransferResult(BaseModel):
 
 def credited_balance(balance_paise: int, amount_paise: int) -> int:
     new_balance = balance_paise + amount_paise
-    if new_balance > MAX_BALANCE_PAISE:
+    if new_balance > database.MAX_BALANCE_PAISE:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="The account balance would exceed the supported limit.",
@@ -86,43 +82,51 @@ def update_balance(connection: Connection, account_id: UUID, balance_paise: int)
     )
 
 
-def create_app(database_path: str | Path | None = None) -> FastAPI:
-    path = Path(database_path or getenv("WALLET_DB_PATH") or DEFAULT_DATABASE_PATH)
+def create_app(database_path: str | Path | None = None, *, api_prefix: str = "") -> FastAPI:
+    path = Path(database_path or getenv("WALLET_DB_PATH") or database.DEFAULT_DATABASE_PATH)
     path = path.expanduser().resolve()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        initialize_database(path)
+        database.initialize_database(path)
         yield
 
-    app = FastAPI(title="Wallet API", lifespan=lifespan)
+    app = FastAPI(
+        title="Wallet API",
+        lifespan=lifespan,
+        docs_url=f"{api_prefix}/docs",
+        openapi_url=f"{api_prefix}/openapi.json",
+        redoc_url=f"{api_prefix}/redoc",
+        swagger_ui_oauth2_redirect_url=f"{api_prefix}/docs/oauth2-redirect",
+    )
 
-    @app.post("/accounts", status_code=status.HTTP_201_CREATED, response_model=AccountBalance)
-    def create_account(idempotency_key: IdempotencyKey = None) -> AccountBalance | Response:
-        with write_transaction(path) as connection:
+    @app.post(f"{api_prefix}/accounts", status_code=status.HTTP_201_CREATED, response_model=AccountBalance)
+    def create_account(idempotency_key: idempotency.IdempotencyKey = None) -> AccountBalance | Response:
+        with database.write_transaction(path) as connection:
             def insert() -> AccountBalance:
                 account_id = uuid4()
-                code = allocate_account_code(connection)
+                code = database.allocate_account_code(connection)
                 connection.execute(
                     "INSERT INTO accounts (account_id, account_code, balance_paise) VALUES (?, ?, 0)",
                     (str(account_id), code),
                 )
                 return AccountBalance(account_id=account_id, account_code=code, balance_paise=0)
 
-            return execute_write(
+            return idempotency.execute_write(
                 connection, idempotency_key, ("/accounts",), insert, status.HTTP_201_CREATED
             )
 
-    @app.get("/accounts/{account_id}/balance")
+    @app.get(f"{api_prefix}/accounts/{{account_id}}/balance")
     def read_balance(account_id: AccountReference) -> AccountBalance:
-        with connect(path) as connection:
+        with database.connect(path) as connection:
             return require_account(find_account(connection, account_id), account_id)
 
-    @app.post("/accounts/{account_id}/deposit", response_model=AccountBalance)
+    @app.post(f"{api_prefix}/accounts/{{account_id}}/deposit", response_model=AccountBalance)
     def deposit(
-        account_id: AccountReference, request: DepositRequest, idempotency_key: IdempotencyKey = None
+        account_id: AccountReference, request: DepositRequest,
+        idempotency_key: idempotency.IdempotencyKey = None,
     ) -> AccountBalance | Response:
-        with write_transaction(path) as connection:
+        with database.write_transaction(path) as connection:
             found = find_account(connection, account_id)
             identity = account_identity(found, account_id)
 
@@ -133,13 +137,15 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 return account.model_copy(update={"balance_paise": balance_paise})
 
             operation = ("/accounts/{account_id}/deposit", identity, request.amount_paise)
-            return execute_write(connection, idempotency_key, operation, apply_deposit)
+            return idempotency.execute_write(connection, idempotency_key, operation, apply_deposit)
 
-    @app.post("/transfers", response_model=TransferResult)
-    def transfer(request: TransferRequest, idempotency_key: IdempotencyKey = None) -> TransferResult | Response:
+    @app.post(f"{api_prefix}/transfers", response_model=TransferResult)
+    def transfer(
+        request: TransferRequest, idempotency_key: idempotency.IdempotencyKey = None
+    ) -> TransferResult | Response:
         from_id = request.from_account_id
         to_id = request.to_account_id
-        with write_transaction(path) as connection:
+        with database.write_transaction(path) as connection:
             found_from = find_account(connection, from_id)
             found_to = find_account(connection, to_id)
             from_identity = account_identity(found_from, from_id)
@@ -168,7 +174,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 )
 
             operation = ("/transfers", from_identity, to_identity, request.amount_paise)
-            return execute_write(connection, idempotency_key, operation, apply_transfer)
+            return idempotency.execute_write(connection, idempotency_key, operation, apply_transfer)
 
     return app
 

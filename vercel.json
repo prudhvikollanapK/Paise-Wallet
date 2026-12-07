@@ -8,7 +8,7 @@
     "server": {
       "root": "server",
       "framework": "fastapi",
-      "entrypoint": "main:app"
+      "entrypoint": "vercel_app:app"
     }
   },
   "rewrites": [

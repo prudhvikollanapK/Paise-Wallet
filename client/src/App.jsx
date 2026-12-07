@@ -7,6 +7,8 @@ import {
   formatPaise, formatRupees, parseAccountCode, parsePaise, saveAccountReferences, savedAccountReferences,
 } from './wallet.js';
 
+const apiDocsUrl = import.meta.env.DEV ? `${apiOrigin}/docs` : '/api/docs';
+
 function syncSavedAccounts(checked, accounts) {
   const remaining = savedAccountReferences().filter((reference) => !checked.includes(reference));
   saveAccountReferences([...remaining, ...accounts.map((account) => account.account_code)]);
@@ -170,7 +172,7 @@ export default function App() {
       <header className="site-header">
         <div className="shell header-inner">
           <div className="wordmark"><span aria-hidden="true">₹</span> Paise Wallet</div>
-          <a className="docs-link" href={`${apiOrigin}/docs`} target="_blank" rel="noreferrer">
+          <a className="docs-link" href={apiDocsUrl} target="_blank" rel="noreferrer">
             API docs <span aria-hidden="true">↗</span>
           </a>
         </div>
