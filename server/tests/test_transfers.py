@@ -1,7 +1,8 @@
 from asyncio import gather
 from collections import Counter
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, closing
 from pathlib import Path
+from sqlite3 import connect
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
@@ -24,8 +25,8 @@ class TransferTests(IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["balance_paise"], 500)
 
-    async def start_app(self) -> AsyncClient:
-        app = create_app(self.database_path)
+    async def start_app(self, database_path: Path | None = None) -> AsyncClient:
+        app = create_app(database_path or self.database_path)
         await self.running_apps.enter_async_context(app.router.lifespan_context(app))
         return await self.running_apps.enter_async_context(
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
@@ -36,14 +37,17 @@ class TransferTests(IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 201)
         account = response.json()
         self.assertEqual(account["balance_paise"], 0)
+        self.assertRegex(account["account_code"], r"^[A-Z0-9]{8}$")
         return account["account_id"]
 
-    async def assert_balance(self, account_id: str, expected_paise: int) -> None:
+    async def assert_balance(self, account_id: str, expected_paise: int) -> dict:
         response = await self.client.get(f"/accounts/{account_id}/balance")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(), {"account_id": account_id, "balance_paise": expected_paise}
-        )
+        balance = response.json()
+        self.assertEqual(balance["account_id"], account_id)
+        self.assertEqual(balance["balance_paise"], expected_paise)
+        self.assertRegex(balance["account_code"], r"^[A-Z0-9]{8}$")
+        return balance
 
     async def send_transfer(
         self, amount_paise: int, client: AsyncClient | None = None, *, key: str | None = None
@@ -66,12 +70,10 @@ class TransferTests(IsolatedAsyncioTestCase):
         self.assertEqual(
             response.json(),
             {
-                "from_account": {"account_id": self.sender, "balance_paise": 0},
-                "to_account": {"account_id": self.recipient, "balance_paise": 500},
+                "from_account": await self.assert_balance(self.sender, 0),
+                "to_account": await self.assert_balance(self.recipient, 500),
             },
         )
-        await self.assert_balance(self.sender, 0)
-        await self.assert_balance(self.recipient, 500)
 
     async def test_insufficient_funds_preserves_both_balances(self) -> None:
         response = await self.send_transfer(501)
@@ -173,3 +175,56 @@ class TransferTests(IsolatedAsyncioTestCase):
         self.assertEqual(fresh.status_code, 200)
         await self.assert_balance(self.sender, 9)
         await self.assert_balance(self.recipient, 501)
+
+    async def test_codes_work_for_deposits_lookup_and_transfer_retries(self) -> None:
+        sender_code = (await self.assert_balance(self.sender, 500))["account_code"]
+        recipient_code = (await self.assert_balance(self.recipient, 0))["account_code"]
+        self.assertNotEqual(sender_code, recipient_code)
+
+        deposit = await self.client.post(
+            f"/accounts/{sender_code.lower()}/deposit", json={"amount_paise": 50}
+        )
+        self.assertEqual(deposit.status_code, 200)
+        sent = await self.client.post(
+            "/transfers",
+            json={
+                "from_account_id": sender_code.lower(),
+                "to_account_id": recipient_code,
+                "amount_paise": 200,
+            },
+            headers={"Idempotency-Key": "switch-reference"},
+        )
+        self.assertEqual(sent.status_code, 200)
+
+        replay = await self.send_transfer(200, key="switch-reference")
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.headers["Idempotency-Replayed"], "true")
+        self.assertEqual(replay.json(), sent.json())
+
+        lookup = await self.client.get(f"/accounts/{recipient_code.lower()}/balance")
+        self.assertEqual(lookup.status_code, 200)
+        self.assertEqual(lookup.json(), sent.json()["to_account"])
+        await self.assert_balance(self.sender, 350)
+
+    async def test_existing_accounts_get_codes_that_survive_restart(self) -> None:
+        database_path = self.database_path.with_name("before-codes.sqlite3")
+        with closing(connect(database_path)) as connection, connection:
+            connection.execute("CREATE TABLE accounts (account_id TEXT PRIMARY KEY, balance_paise INTEGER)")
+            connection.executemany("INSERT INTO accounts VALUES (?, ?)", [(self.sender, 75), (self.recipient, 25)])
+
+        upgraded = await self.start_app(database_path)
+        sender = await upgraded.get(f"/accounts/{self.sender}/balance")
+        recipient = await upgraded.get(f"/accounts/{self.recipient}/balance")
+        self.assertEqual(sender.status_code, 200)
+        self.assertEqual(recipient.status_code, 200)
+        sender_code = sender.json()["account_code"]
+        self.assertRegex(sender_code, r"^[A-Z0-9]{8}$")
+        self.assertNotEqual(sender_code, recipient.json()["account_code"])
+        self.assertEqual(sender.json()["balance_paise"], 75)
+        self.assertEqual(recipient.json()["balance_paise"], 25)
+
+        await self.running_apps.aclose()
+        restarted = await self.start_app(database_path)
+        persisted = await restarted.get(f"/accounts/{sender_code}/balance")
+        self.assertEqual(persisted.status_code, 200)
+        self.assertEqual(persisted.json(), sender.json())

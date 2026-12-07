@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { shortAccountId } from './wallet.js';
 
 function AmountField({ value, onChange }) {
   return (
@@ -31,7 +30,7 @@ export function DepositForm({ disabled, onDeposit }) {
       <form onSubmit={submit}>
         <fieldset disabled={disabled}>
           <AmountField value={amount} onChange={setAmount} />
-          <button type="submit" className="button button-secondary">Add funds</button>
+          <button type="submit" className="button button-primary">Add funds</button>
         </fieldset>
       </form>
     </section>
@@ -40,17 +39,11 @@ export function DepositForm({ disabled, onDeposit }) {
 
 export function TransferForm({ recipients, disabled, onTransfer }) {
   const [recipient, setRecipient] = useState('');
-  const [externalId, setExternalId] = useState('');
   const [amount, setAmount] = useState('');
-  const isCustomRecipient = recipient === 'other';
-  const selectedRecipient = isCustomRecipient || recipients.some(({ account_id: id }) => id === recipient)
-    ? recipient
-    : '';
 
   async function submit(event) {
     event.preventDefault();
-    const accountId = isCustomRecipient ? externalId : selectedRecipient;
-    if (await onTransfer(accountId, amount)) setAmount('');
+    if (await onTransfer(recipient, amount)) setAmount('');
   }
 
   return (
@@ -58,27 +51,22 @@ export function TransferForm({ recipients, disabled, onTransfer }) {
       <h2 id="transfer-title"><span className="action-mark" aria-hidden="true">↗</span> Transfer</h2>
       <form onSubmit={submit}>
         <fieldset disabled={disabled}>
-          <div className="field">
-            <label htmlFor="transfer-recipient">Recipient</label>
-            <select id="transfer-recipient" required value={selectedRecipient} onChange={(event) => setRecipient(event.target.value)}>
-              <option value="" disabled>Select an account</option>
-              {recipients.map(({ account_id: id }) => <option key={id} value={id}>{shortAccountId(id)}</option>)}
-              <option value="other">Enter another account ID</option>
-            </select>
-          </div>
-          {isCustomRecipient && (
-            <label className="field">
-              <span>Recipient account ID</span>
-              <input
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="Paste an account ID"
-                required
-                value={externalId}
-                onChange={(event) => setExternalId(event.target.value)}
-              />
-            </label>
-          )}
+          <label className="field">
+            <span>Recipient account code</span>
+            <input
+              list="transfer-recipients"
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              placeholder="Enter or paste a code"
+              required
+              value={recipient}
+              onChange={(event) => setRecipient(event.target.value)}
+            />
+          </label>
+          <datalist id="transfer-recipients">
+            {recipients.map(({ account_code: code }) => <option key={code} value={code} />)}
+          </datalist>
           <AmountField value={amount} onChange={setAmount} />
           <button type="submit" className="button button-primary">Send transfer</button>
         </fieldset>

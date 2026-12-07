@@ -46,21 +46,23 @@ async function request(path, options = {}) {
   return { data, replayed: response.headers.get('Idempotency-Replayed') === 'true' };
 }
 
-async function post(path, body) {
-  const json = JSON.stringify(body);
-  const requestId = `paise-wallet.pending:${path}:${json ?? ''}`;
+async function post(path, body, { retryPath = path, retryBody = body, resolveResult = accountResult } = {}) {
+  // Keep existing pending retries associated with the account's permanent identity.
+  const requestId = `paise-wallet.pending:${retryPath}:${JSON.stringify(retryBody) ?? ''}`;
   const key = pendingKey(requestId);
+  let response;
 
   try {
-    const result = await request(path, {
+    response = await request(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
-      body: json,
+      body: JSON.stringify(body),
     });
+    const result = await resolveResult(response.data, response.replayed);
     clearPendingKey(requestId, key);
     return result;
   } catch (error) {
-    if ([404, 409, 422].includes(error.status)) {
+    if (!response && [404, 409, 422].includes(error.status)) {
       clearPendingKey(requestId, key);
       throw error;
     }
@@ -68,37 +70,38 @@ async function post(path, body) {
   }
 }
 
-function refreshReplayedBalance(balance) {
+async function refreshReplayedBalance(balance) {
   // A replay describes the original write. Prefer the latest balance when available.
-  return readBalance(balance.account_id).catch(() => balance);
+  try {
+    return await readBalance(balance.account_code ?? balance.account_id);
+  } catch (error) {
+    if (!balance.account_code) throw error;
+    return balance;
+  }
 }
 
-async function postBalance(path, body) {
-  const { data, replayed } = await post(path, body);
-  return replayed ? refreshReplayedBalance(data) : data;
+function accountResult(balance, replayed) {
+  return replayed || !balance.account_code ? refreshReplayedBalance(balance) : balance;
 }
 
 export function createAccount() {
-  return postBalance('/accounts');
+  return post('/accounts');
 }
 
-export async function readBalance(accountId, signal) {
-  const { data } = await request(`/accounts/${encodeURIComponent(accountId)}/balance`, { signal });
+export async function readBalance(reference, signal) {
+  const { data } = await request(`/accounts/${encodeURIComponent(reference)}/balance`, { signal });
+  if (!data.account_code) throw new Error('Restart FastAPI to load account codes.');
   return data;
 }
 
-export function deposit(accountId, amountPaise) {
-  return postBalance(`/accounts/${encodeURIComponent(accountId)}/deposit`, { amount_paise: amountPaise });
+export function deposit(account, amountPaise) {
+  return post(`/accounts/${account.account_code}/deposit`, { amount_paise: amountPaise }, {
+    retryPath: `/accounts/${account.account_id}/deposit`,
+  });
 }
 
-export async function transfer(fromAccountId, toAccountId, amountPaise) {
-  const { data, replayed } = await post('/transfers', {
-    from_account_id: fromAccountId,
-    to_account_id: toAccountId,
-    amount_paise: amountPaise,
-  });
+async function transferResult(data, replayed) {
   if (!replayed) return data;
-
   const [from_account, to_account] = await Promise.all([
     refreshReplayedBalance(data.from_account),
     refreshReplayedBalance(data.to_account),
@@ -106,10 +109,25 @@ export async function transfer(fromAccountId, toAccountId, amountPaise) {
   return { from_account, to_account };
 }
 
-export async function readBalances(accountIds, signal) {
-  const balances = await Promise.all(accountIds.map(async (id) => {
+export function transfer(sender, recipient, amountPaise) {
+  return post('/transfers', {
+    from_account_id: sender.account_code,
+    to_account_id: recipient.account_code,
+    amount_paise: amountPaise,
+  }, {
+    retryBody: {
+      from_account_id: sender.account_id,
+      to_account_id: recipient.account_id,
+      amount_paise: amountPaise,
+    },
+    resolveResult: transferResult,
+  });
+}
+
+export async function readBalances(references, signal) {
+  const balances = await Promise.all(references.map(async (reference) => {
     try {
-      return await readBalance(id, signal);
+      return await readBalance(reference, signal);
     } catch (error) {
       if (error.status === 404) return null;
       throw error;

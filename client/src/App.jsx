@@ -3,38 +3,41 @@ import { apiOrigin } from '../local-api.js';
 import Accounts from './Accounts.jsx';
 import { DepositForm, TransferForm } from './MoneyActions.jsx';
 import { createAccount, deposit, readBalance, readBalances, transfer } from './api.js';
-import { formatPaise, formatRupees, parseAccountId, parsePaise, saveAccountIds, savedAccountIds } from './wallet.js';
+import {
+  formatPaise, formatRupees, parseAccountCode, parsePaise, saveAccountReferences, savedAccountReferences,
+} from './wallet.js';
 
-function syncSavedIds(checkedIds, accounts) {
-  const remainingIds = savedAccountIds().filter((id) => !checkedIds.includes(id));
-  saveAccountIds([...remainingIds, ...accounts.map((account) => account.account_id)]);
+function syncSavedAccounts(checked, accounts) {
+  const remaining = savedAccountReferences().filter((reference) => !checked.includes(reference));
+  saveAccountReferences([...remaining, ...accounts.map((account) => account.account_code)]);
 }
 
-function refreshNotice(checkedIds, accounts) {
-  return checkedIds.length > accounts.length
+function uniqueAccounts(accounts) {
+  return [...new Map(accounts.map((account) => [account.account_code, account])).values()];
+}
+
+function refreshNotice(checked, accounts) {
+  return checked.length > accounts.length
     ? 'Some saved accounts no longer exist on the server.'
     : 'Balances refreshed.';
 }
 
 function Balance({ account, busy, onCopy }) {
-  const hasBalance = account?.balance_paise != null;
-
   return (
     <section className="balance-card" aria-labelledby="balance-title">
       <h2 id="balance-title">Available balance</h2>
-      <p className="balance-value">{hasBalance ? formatRupees(account.balance_paise) : '—'}</p>
+      <p className="balance-value">{account ? formatRupees(account.balance_paise) : '—'}</p>
       <p className="balance-detail">
-        {hasBalance && formatPaise(account.balance_paise)}
-        {!hasBalance && (account ? 'Refresh accounts to load this balance.' : 'Create or open an account to see its balance.')}
+        {account ? formatPaise(account.balance_paise) : 'Create or open an account to see its balance.'}
       </p>
       {account && (
         <div className="balance-account">
           <div>
-            <span className="balance-account-label">Account ID</span>
-            <code>{account.account_id}</code>
+            <span className="balance-account-label">Account code</span>
+            <code>{account.account_code}</code>
           </div>
           <button type="button" className="button button-copy" disabled={busy} onClick={onCopy}>
-            Copy ID
+            Copy code
           </button>
         </div>
       )}
@@ -43,30 +46,27 @@ function Balance({ account, busy, onCopy }) {
 }
 
 export default function App() {
-  const [accounts, setAccounts] = useState(() => savedAccountIds().map((id) => ({
-    account_id: id,
-    balance_paise: null,
-  })));
-  const [selectedId, setSelectedId] = useState(null);
+  const [accounts, setAccounts] = useState([]);
+  const [selectedCode, setSelectedCode] = useState(null);
   const [pending, setPending] = useState('Loading accounts…');
   const [notice, setNotice] = useState(null);
 
-  const activeAccount = accounts.find((account) => account.account_id === selectedId) ?? accounts[0];
-  const activeId = activeAccount?.account_id;
-  const recipients = accounts.filter((account) => account.account_id !== activeId && account.balance_paise !== null);
-  const actionsDisabled = Boolean(pending) || activeAccount?.balance_paise == null;
+  const activeAccount = accounts.find((account) => account.account_code === selectedCode) ?? accounts[0];
+  const activeCode = activeAccount?.account_code;
+  const recipients = accounts.filter((account) => account.account_code !== activeCode);
+  const actionsDisabled = Boolean(pending) || !activeAccount;
 
   useEffect(() => {
     const controller = new AbortController();
-    const ids = savedAccountIds();
+    const references = savedAccountReferences();
 
     async function loadAccounts() {
       try {
-        const balances = await readBalances(ids, controller.signal);
+        const balances = await readBalances(references, controller.signal);
         if (controller.signal.aborted) return;
-        syncSavedIds(ids, balances);
-        setAccounts(balances);
-        if (ids.length > balances.length) setNotice({ text: refreshNotice(ids, balances) });
+        syncSavedAccounts(references, balances);
+        setAccounts(uniqueAccounts(balances));
+        if (references.length > balances.length) setNotice({ text: refreshNotice(references, balances) });
       } catch (error) {
         if (!controller.signal.aborted) setNotice({ text: error.message, error: true });
       } finally {
@@ -79,15 +79,13 @@ export default function App() {
   }, []);
 
   function mergeAccounts(updates) {
-    const byId = new Map(accounts.map((account) => [account.account_id, account]));
-    for (const account of updates) byId.set(account.account_id, account);
-    setAccounts([...byId.values()]);
+    setAccounts(uniqueAccounts([...accounts, ...updates]));
   }
 
   function saveAndSelect(account) {
     mergeAccounts([account]);
-    saveAccountIds([...savedAccountIds(), account.account_id]);
-    setSelectedId(account.account_id);
+    syncSavedAccounts([account.account_id], [account]);
+    setSelectedCode(account.account_code);
   }
 
   async function runAction(label, action) {
@@ -105,8 +103,8 @@ export default function App() {
     }
   }
 
-  function selectAccount(id) {
-    setSelectedId(id);
+  function selectAccount(code) {
+    setSelectedCode(code);
     setNotice(null);
   }
 
@@ -119,50 +117,51 @@ export default function App() {
 
   function openAccount(input) {
     return runAction('Opening account…', async () => {
-      saveAndSelect(await readBalance(parseAccountId(input)));
+      saveAndSelect(await readBalance(parseAccountCode(input)));
       return 'Account opened.';
     });
   }
 
   function refreshAccounts() {
     return runAction('Refreshing balances…', async () => {
-      const ids = [...new Set([...accounts.map((account) => account.account_id), ...savedAccountIds()])];
-      const balances = await readBalances(ids);
-      syncSavedIds(ids, balances);
-      setAccounts(balances);
-      return refreshNotice(ids, balances);
+      const references = [...new Set([...accounts.map((account) => account.account_code), ...savedAccountReferences()])];
+      const balances = await readBalances(references);
+      syncSavedAccounts(references, balances);
+      setAccounts(uniqueAccounts(balances));
+      return refreshNotice(references, balances);
     });
   }
 
   function addFunds(input) {
     return runAction('Depositing funds…', async () => {
       const amount = parsePaise(input);
-      mergeAccounts([await deposit(activeId, amount)]);
+      mergeAccounts([await deposit(activeAccount, amount)]);
       return `Deposited ${formatPaise(amount)}.`;
     });
   }
 
-  function sendFunds(recipient, input) {
+  function sendFunds(recipientInput, input) {
     return runAction('Sending transfer…', async () => {
       const amount = parsePaise(input);
-      const result = await transfer(activeId, parseAccountId(recipient), amount);
+      const code = parseAccountCode(recipientInput);
+      const savedRecipient = accounts.find((account) => account.account_code === code);
+      const recipient = savedRecipient ?? await readBalance(code);
+      const result = await transfer(activeAccount, recipient, amount);
       const updates = [result.from_account];
-      if (accounts.some((account) => account.account_id === result.to_account.account_id)) {
-        updates.push(result.to_account);
-      }
+      if (savedRecipient) updates.push(result.to_account);
       mergeAccounts(updates);
       return `Transferred ${formatPaise(amount)}.`;
     });
   }
 
-  function copyAccountId() {
-    return runAction('Copying account ID…', async () => {
+  function copyAccountCode() {
+    return runAction('Copying account code…', async () => {
       try {
-        await navigator.clipboard.writeText(activeId);
+        await navigator.clipboard.writeText(activeCode);
       } catch {
-        throw new Error('Could not copy. Select the account ID to copy it manually.');
+        throw new Error('Could not copy. Select the account code to copy it manually.');
       }
-      return 'Account ID copied.';
+      return 'Account code copied.';
     });
   }
 
@@ -196,7 +195,8 @@ export default function App() {
         <div className="wallet-layout">
           <Accounts
             accounts={accounts}
-            activeId={activeId}
+            activeCode={activeCode}
+            hasSavedReferences={savedAccountReferences().length > 0}
             busy={Boolean(pending)}
             loading={pending === 'Loading accounts…'}
             onSelect={selectAccount}
@@ -205,11 +205,11 @@ export default function App() {
           />
 
           <div className="wallet-detail">
-            <Balance account={activeAccount} busy={Boolean(pending)} onCopy={copyAccountId} />
+            <Balance account={activeAccount} busy={Boolean(pending)} onCopy={copyAccountCode} />
             <div className="actions-grid">
-              <DepositForm key={`deposit-${activeId}`} disabled={actionsDisabled} onDeposit={addFunds} />
+              <DepositForm key={`deposit-${activeCode}`} disabled={actionsDisabled} onDeposit={addFunds} />
               <TransferForm
-                key={`transfer-${activeId}`}
+                key={`transfer-${activeCode}`}
                 recipients={recipients}
                 disabled={actionsDisabled}
                 onTransfer={sendFunds}
