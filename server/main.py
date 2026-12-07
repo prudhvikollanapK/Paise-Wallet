@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI, HTTPException, Response, status
 from pydantic import BaseModel, Field, StringConstraints
 
-from .database import (
+from database import (
     DEFAULT_DATABASE_PATH,
     MAX_BALANCE_PAISE,
     allocate_account_code,
@@ -17,7 +17,7 @@ from .database import (
     initialize_database,
     write_transaction,
 )
-from .idempotency import IdempotencyKey, execute_write
+from idempotency import IdempotencyKey, execute_write
 
 PositivePaise = Annotated[int, Field(strict=True, gt=0, le=MAX_BALANCE_PAISE)]
 AccountCode = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]{8}$", to_upper=True)]
