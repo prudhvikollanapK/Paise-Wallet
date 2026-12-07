@@ -1,12 +1,22 @@
-from threading import Lock
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from os import getenv
+from pathlib import Path
+from sqlite3 import Connection
 from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
-# Keep paise values exact when the React client reads them as JSON numbers.
-MAX_BALANCE_PAISE = 2**53 - 1
+from .database import (
+    DEFAULT_DATABASE_PATH,
+    MAX_BALANCE_PAISE,
+    connect,
+    initialize_database,
+    write_transaction,
+)
+
 PositivePaise = Annotated[int, Field(strict=True, gt=0, le=MAX_BALANCE_PAISE)]
 
 
@@ -40,38 +50,58 @@ def credited_balance(balance_paise: int, amount_paise: int) -> int:
     return new_balance
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(title="Wallet API")
-    balances: dict[UUID, int] = {}
-    lock = Lock()
+def existing_balance(connection: Connection, account_id: UUID) -> int:
+    row = connection.execute(
+        "SELECT balance_paise FROM accounts WHERE account_id = ?", (str(account_id),)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Account {account_id} was not found.",
+        )
+    return row[0]
 
-    def existing_balance(account_id: UUID) -> int:
-        if account_id not in balances:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Account {account_id} was not found.",
-            )
-        return balances[account_id]
+
+def update_balance(connection: Connection, account_id: UUID, balance_paise: int) -> None:
+    connection.execute(
+        "UPDATE accounts SET balance_paise = ? WHERE account_id = ?",
+        (balance_paise, str(account_id)),
+    )
+
+
+def create_app(database_path: str | Path | None = None) -> FastAPI:
+    path = Path(database_path or getenv("WALLET_DB_PATH") or DEFAULT_DATABASE_PATH)
+    path = path.expanduser().resolve()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        initialize_database(path)
+        yield
+
+    app = FastAPI(title="Wallet API", lifespan=lifespan)
 
     @app.post("/accounts", status_code=status.HTTP_201_CREATED)
     def create_account() -> AccountBalance:
         account_id = uuid4()
-        with lock:
-            balances[account_id] = 0
+        with write_transaction(path) as connection:
+            connection.execute(
+                "INSERT INTO accounts (account_id, balance_paise) VALUES (?, 0)",
+                (str(account_id),),
+            )
         return AccountBalance(account_id=account_id, balance_paise=0)
 
     @app.get("/accounts/{account_id}/balance")
     def read_balance(account_id: UUID) -> AccountBalance:
-        with lock:
-            balance_paise = existing_balance(account_id)
+        with connect(path) as connection:
+            balance_paise = existing_balance(connection, account_id)
         return AccountBalance(account_id=account_id, balance_paise=balance_paise)
 
     @app.post("/accounts/{account_id}/deposit")
     def deposit(account_id: UUID, request: DepositRequest) -> AccountBalance:
-        with lock:
-            current_balance = existing_balance(account_id)
+        with write_transaction(path) as connection:
+            current_balance = existing_balance(connection, account_id)
             balance_paise = credited_balance(current_balance, request.amount_paise)
-            balances[account_id] = balance_paise
+            update_balance(connection, account_id, balance_paise)
         return AccountBalance(account_id=account_id, balance_paise=balance_paise)
 
     @app.post("/transfers")
@@ -84,9 +114,9 @@ def create_app() -> FastAPI:
                 detail="Choose two different accounts.",
             )
 
-        with lock:
-            from_balance = existing_balance(from_id)
-            to_balance = existing_balance(to_id)
+        with write_transaction(path) as connection:
+            from_balance = existing_balance(connection, from_id)
+            to_balance = existing_balance(connection, to_id)
             if from_balance < request.amount_paise:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -95,8 +125,8 @@ def create_app() -> FastAPI:
 
             from_balance -= request.amount_paise
             to_balance = credited_balance(to_balance, request.amount_paise)
-            balances[from_id] = from_balance
-            balances[to_id] = to_balance
+            update_balance(connection, from_id, from_balance)
+            update_balance(connection, to_id, to_balance)
 
         return TransferResult(
             from_account=AccountBalance(account_id=from_id, balance_paise=from_balance),
